@@ -33,7 +33,6 @@ import 'package:media_kit/src/player/native/core/native_library.dart';
 import 'package:media_kit/src/player/native/utils/android_asset_loader.dart';
 import 'package:media_kit/src/player/native/utils/android_helper.dart';
 import 'package:media_kit/src/player/native/utils/isolates.dart';
-import 'package:media_kit/src/player/native/utils/native_reference_holder.dart';
 import 'package:media_kit/src/player/native/utils/temp_file.dart';
 import 'package:media_kit/src/player/platform_player.dart';
 
@@ -43,34 +42,6 @@ import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 void nativeEnsureInitialized({String? libmpv}) {
   AndroidHelper.ensureInitialized();
   NativeLibrary.ensureInitialized(libmpv: libmpv);
-  NativeReferenceHolder.ensureInitialized((references) async {
-    if (references.isEmpty) {
-      return;
-    }
-    const tag = NativeReferenceHolder.kTag;
-    print('$tag Found ${references.length} reference(s).');
-    print('$tag Disposing:\n${references.map((e) => e.address).join('\n')}');
-
-    // First, clear wakeup callbacks on all old handles to prevent mpv from
-    // invoking deleted Dart NativeCallable trampolines (SIGABRT on Flutter 3.38+).
-    // mpv_set_wakeup_callback is synchronous: once it returns, mpv will never
-    // call the old (dead) trampoline again.
-    // See: https://github.com/media-kit/media-kit/issues/1314
-    final mpv = generated.MPV(DynamicLibrary.open(NativeLibrary.path));
-    for (final reference in references) {
-      mpv.mpv_set_wakeup_callback(reference.cast(), nullptr, nullptr);
-    }
-
-    // Now it's safe to send quit; mpv won't try to notify Dart anymore.
-    final cmd = 'quit'.toNativeUtf8();
-    try {
-      for (final reference in references) {
-        mpv.mpv_command_string(reference.cast(), cmd.cast());
-      }
-    } finally {
-      calloc.free(cmd);
-    }
-  });
 }
 
 /// {@template native_player}
@@ -103,7 +74,6 @@ class NativePlayer extends PlatformPlayer {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
-      await NativeReferenceHolder.instance.remove(ctx);
       await stop(notify: false, synchronized: false);
 
       disposed = true;
@@ -2584,7 +2554,6 @@ class NativePlayer extends PlatformPlayer {
       calloc.free(load);
       calloc.free(unload);
 
-      await NativeReferenceHolder.instance.add(ctx);
     });
   }
 

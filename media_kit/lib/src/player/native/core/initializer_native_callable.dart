@@ -8,6 +8,7 @@ import 'dart:ffi';
 
 import 'package:media_kit/ffi/ffi.dart';
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
+import 'package:media_kit/src/player/native/core/wakeup_port.dart';
 import 'package:synchronized/synchronized.dart';
 
 /// {@template initializer_native_callable}
@@ -47,12 +48,25 @@ class InitializerNativeCallable {
       calloc.free(value);
     }
     mpv.mpv_initialize(ctx);
-    final nativeCallable = WakeUpNativeCallable.listener(_callback);
-    final nativeFunction = nativeCallable.nativeFunction;
     _locks[ctx.address] = Lock();
     _eventCallbacks[ctx.address] = callback;
-    _wakeUpNativeCallables[ctx.address] = nativeCallable;
-    mpv.mpv_set_wakeup_callback(ctx, nativeFunction.cast(), ctx.cast());
+    // A Dart port rather than a NativeCallable where the app ships the
+    // media_kit_wakeup_port shim: libmpv then holds no pointer into the VM, so
+    // wakeup racing isolate shutdown is dropped instead of fatal (media-kit
+    // #1477). See WakeupPort.
+    final wakeup =
+        _wakeup ??= WakeupPort.maybeCreate((address) => _callback(Pointer.fromAddress(address)));
+    if (wakeup != null) {
+      mpv.mpv_set_wakeup_callback(
+        ctx,
+        WakeupPort.nativeFunction.cast(),
+        wakeup.userdata(ctx.address),
+      );
+    } else {
+      final nativeCallable = WakeUpNativeCallable.listener(_callback);
+      _wakeUpNativeCallables[ctx.address] = nativeCallable;
+      mpv.mpv_set_wakeup_callback(ctx, nativeCallable.nativeFunction.cast(), ctx.cast());
+    }
     return ctx;
   }
 
@@ -61,10 +75,9 @@ class InitializerNativeCallable {
     _locks.remove(ctx.address);
     _eventCallbacks.remove(ctx.address);
 
-    // Clear the wakeup callback in libmpv before closing NativeCallable
-    // to prevent libmpv from invoking a deleted callback
+    // Clear the wakeup callback in libmpv before freeing what it points at.
     mpv.mpv_set_wakeup_callback(ctx, nullptr, nullptr);
-    
+    _wakeup?.free(ctx.address);
     _wakeUpNativeCallables.remove(ctx.address)?.close();
   }
 
@@ -82,6 +95,7 @@ class InitializerNativeCallable {
   final _locks = HashMap<int, Lock>();
   final _eventCallbacks = EventCallbackMap();
   final _wakeUpNativeCallables = WakeUpNativeCallableMap();
+  WakeupPort? _wakeup;
 }
 
 typedef WakeUpCallback = Void Function(Pointer<generated.mpv_handle>);

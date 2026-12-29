@@ -33,9 +33,16 @@ class AndroidVideoController extends PlatformVideoController {
   /// [Lock] used to synchronize [onLoadHooks], [onUnloadHooks] & [subscription].
   final lock = Lock();
 
+  bool _disposed = false;
+
+  bool get _isDisposed => _disposed || platform.disposed;
+
   NativePlayer get platform => player.platform as NativePlayer;
 
   Future<void> setProperty(String key, String value) async {
+    if (_isDisposed) {
+      return;
+    }
     await platform.setProperty(key, value, waitForInitialization: false);
   }
 
@@ -48,6 +55,9 @@ class AndroidVideoController extends PlatformVideoController {
   /// Listener for updating the --wid property.
   Future<void> widListener() {
     return lock.synchronized(() async {
+      if (_isDisposed) {
+        return;
+      }
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
       final androidSurfaceSizeValue = [width, height].join('x');
@@ -68,15 +78,30 @@ class AndroidVideoController extends PlatformVideoController {
           if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
         },
       );
+      if (_isDisposed) {
+        return;
+      }
       // Instead of seeking to the start (Duration.zero), seek to the current playback position
       // without jumping the user to the start of the media.
       final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      try {
+        await player.seek(currentPosition);
+      } on AssertionError {
+        if (!_isDisposed) {
+          rethrow;
+        }
+      }
     });
   }
 
   /// [StreamSubscription] for listening to video [Rect].
   StreamSubscription<VideoParams>? videoParamsSubscription;
+
+  @visibleForTesting
+  AndroidVideoController.forTest(
+    Player player,
+    VideoControllerConfiguration configuration,
+  ) : this._(player, configuration);
 
   /// {@macro android_video_controller}
   AndroidVideoController._(
@@ -86,6 +111,9 @@ class AndroidVideoController extends PlatformVideoController {
     wid.addListener(widListener);
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) => lock.synchronized(() async {
+        if (_isDisposed) {
+          return;
+        }
         final int width;
         final int height;
         if (event.rotate == 0 || event.rotate == 180) {
@@ -105,6 +133,9 @@ class AndroidVideoController extends PlatformVideoController {
         }
 
         final handle = await player.handle;
+        if (_isDisposed) {
+          return;
+        }
 
         await _channel.invokeMethod(
           'VideoOutputManager.SetSurfaceSize',
@@ -114,6 +145,9 @@ class AndroidVideoController extends PlatformVideoController {
             'height': height.toString(),
           },
         );
+        if (_isDisposed) {
+          return;
+        }
 
         rect.value = Rect.fromLTWH(
           0.0,
@@ -227,11 +261,15 @@ class AndroidVideoController extends PlatformVideoController {
     );
   }
 
+  @visibleForTesting
+  Future<void> disposeForTest() => _dispose();
+
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
-    super.dispose();
-    wid.dispose();
+    _disposed = true;
     wid.removeListener(widListener);
+    wid.dispose();
+    super.dispose();
     await videoParamsSubscription?.cancel();
     final handle = await player.handle;
     _controllers.remove(handle);
@@ -267,9 +305,12 @@ class AndroidVideoController extends PlatformVideoController {
                     );
                     final int id = call.arguments['id'];
                     final int wid = call.arguments['wid'];
-                    _controllers[handle]?.rect.value = rect;
-                    _controllers[handle]?.id.value = id;
-                    _controllers[handle]?.wid.value = wid;
+                    final controller = _controllers[handle];
+                    if (controller != null && !controller._disposed) {
+                      controller.rect.value = rect;
+                      controller.id.value = id;
+                      controller.wid.value = wid;
+                    }
                     break;
                   }
                 case 'VideoOutput.WaitUntilFirstFrameRenderedNotify':
